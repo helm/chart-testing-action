@@ -151,8 +151,10 @@ install_chart_testing() {
 
         # --fail so an HTTP error is reported as a download failure rather than
         # being saved as the "tarball" and surfacing later as a bogus
-        # signature-verification error.
-        if ! curl --fail --retry 5 --retry-delay 1 -sSLo "${staging_dir}/ct.tar.gz" \
+        # signature-verification error. --retry-all-errors because plain
+        # --retry only covers timeouts and HTTP 408/429/500/502/503/504, so any
+        # other transient status from GitHub Releases (e.g. 618) fails at once.
+        if ! curl --fail --retry 5 --retry-all-errors --retry-delay 5 -sSLo "${staging_dir}/ct.tar.gz" \
           "${ct_url}"; then
           echo "ERROR: Unable to download chart-testing version: v${version}" >&2
           exit 1
@@ -163,7 +165,7 @@ install_chart_testing() {
             # releases publish a separate certificate and signature.
             local verify_args
             if [[ "$(printf '%s\n%s\n' "3.15.0" "${version}" | sort -V | head -n1)" == "3.15.0" ]]; then
-                if ! curl --fail --retry 5 --retry-delay 1 -sSLo "${staging_dir}/ct.tar.gz.sigstore.json" \
+                if ! curl --fail --retry 5 --retry-all-errors --retry-delay 5 -sSLo "${staging_dir}/ct.tar.gz.sigstore.json" \
                   "${ct_url}.sigstore.json"; then
                   echo "ERROR: Unable to download chart-testing version: v${version}" >&2
                   exit 1

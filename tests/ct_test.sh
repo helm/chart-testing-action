@@ -60,6 +60,7 @@ teardown() {
 stub_curl_ok() {
     cat > "${stubdir}/curl" <<EOF
 #!/bin/sh
+echo "\$@" >> "${workdir}/curl.log"
 out=""
 while [ \$# -gt 0 ]; do
     case "\$1" in
@@ -370,6 +371,27 @@ test_verification_method_depends_on_version() {
     teardown
 }
 
+#-----------------------------------------------------------------------------
+# Every download must retry on any error. Plain --retry skips HTTP statuses
+# outside 408/429/500/502/503/504, so a transient error such as GitHub's 618
+# would otherwise fail the run on the first attempt.
+#-----------------------------------------------------------------------------
+test_downloads_retry_all_errors() {
+    setup
+    run_ct --version 3.15.0
+    if [[ ${rc} -ne 0 ]]; then
+        fail "downloads retry all errors" "exit ${rc}: $(output | tail -1)"
+    elif [[ ! -s "${workdir}/curl.log" ]]; then
+        fail "downloads retry all errors" "curl was not invoked"
+    elif grep -v -q -- '--retry-all-errors' "${workdir}/curl.log"; then
+        fail "downloads retry all errors" \
+            "a curl call lacks --retry-all-errors: $(grep -v -- '--retry-all-errors' "${workdir}/curl.log")"
+    else
+        pass "downloads retry all errors"
+    fi
+    teardown
+}
+
 test_missing_tool_cache_is_an_error() {
     setup
     export RUNNER_TOOL_CACHE="${workdir}/does-not-exist"
@@ -395,6 +417,7 @@ main() {
     test_successful_install
     test_verification_method_depends_on_version
     test_missing_tool_cache_is_an_error
+    test_downloads_retry_all_errors
 
     printf '\n%d passed, %d failed\n' "${passes}" "${failures}"
     [[ ${failures} -eq 0 ]]
