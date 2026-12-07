@@ -38,7 +38,7 @@ runs:
   steps:
     - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       if: ${{ inputs.verify_blob != 'false' }}
-    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         version: ${{ inputs.uv_version }}
         github-token: ${{ inputs.github_token }}
