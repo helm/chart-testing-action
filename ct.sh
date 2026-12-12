@@ -38,6 +38,48 @@ validate_version() {
     fi
 }
 
+# Resolved path of the interpreter `uv venv` would use now, or nothing if it
+# cannot be determined. --resolve-links is newer than plain `uv python find`,
+# so fall back for older uv versions pinned via the uv_version input.
+#
+# A bare `uv python find` ignores the UV_PYTHON environment variable that
+# `uv venv` honours, so pass it as the request explicitly when it is set;
+# otherwise a Python change made only via UV_PYTHON would go undetected.
+current_python_interpreter() {
+    local interpreter
+    if [[ -n "${UV_PYTHON:-}" ]]; then
+        interpreter="$(uv python find "${UV_PYTHON}" --resolve-links 2>/dev/null || uv python find "${UV_PYTHON}" 2>/dev/null || true)"
+    else
+        interpreter="$(uv python find --resolve-links 2>/dev/null || uv python find 2>/dev/null || true)"
+    fi
+    if [[ -n "${interpreter}" ]]; then
+        readlink -f "${interpreter}" 2>/dev/null || printf '%s\n' "${interpreter}"
+    fi
+}
+
+# Create the virtual environment and the yamllint/yamale installs in it, then
+# record the interpreter it was built with in ${python_marker}. The marker is
+# written last, only once the environment is complete.
+create_virtual_environment() {
+    local venv_dir="$1"
+    local python_marker="$2"
+    local yamllint_version="$3"
+    local yamale_version="$4"
+
+    echo 'Creating virtual Python environment...'
+    export UV_LINK_MODE=copy
+    uv venv "${venv_dir}"
+    export VIRTUAL_ENV="${venv_dir}"
+
+    echo 'Installing yamllint...'
+    uv pip install "yamllint==${yamllint_version}"
+
+    echo 'Installing Yamale...'
+    uv pip install "yamale==${yamale_version}"
+
+    current_python_interpreter > "${python_marker}"
+}
+
 show_help() {
 cat << EOF
 Usage: $(basename "$0") <options>
@@ -134,6 +176,7 @@ install_chart_testing() {
     fi
     local cache_dir="${RUNNER_TOOL_CACHE}/ct/${version}/${arch}"
     local venv_dir="${cache_dir}/venv"
+    local python_marker="${cache_dir}/.venv-python"
 
     # Only treat the cache as populated when the binary itself is present. An
     # empty or partially populated directory -- left behind by an earlier run
@@ -193,20 +236,33 @@ install_chart_testing() {
         incomplete_cache_dir="${cache_dir}"
         mv "${staging_dir}/extracted" "${cache_dir}"
 
-        echo 'Creating virtual Python environment...'
-        export UV_LINK_MODE=copy
-        uv venv "${venv_dir}"
-        export VIRTUAL_ENV="${venv_dir}"
-
-        echo 'Installing yamllint...'
-        uv pip install "yamllint==${yamllint_version}"
-
-        echo 'Installing Yamale...'
-        uv pip install "yamale==${yamale_version}"
+        create_virtual_environment "${venv_dir}" "${python_marker}" "${yamllint_version}" "${yamale_version}"
 
         # A ct binary in the cache means "installed", so it may only remain
         # there once the virtual environment is complete.
         incomplete_cache_dir=
+    else
+        # On a persistent tool cache (e.g. a self-hosted runner) the venv may
+        # have been built with a different Python than the one active now:
+        # setup-python with check-latest can move to a new patch release
+        # between runs, and the old venv then fails with "incompatible
+        # internal ABI" (#246). Rebuild only the venv when the recorded
+        # interpreter is missing (caches predating the marker) or differs;
+        # the verified ct binary is reused as-is.
+        local recorded_python=""
+        if [[ -f "${python_marker}" ]]; then
+            recorded_python="$(cat "${python_marker}")"
+        fi
+        local active_python
+        active_python="$(current_python_interpreter)"
+
+        if [[ "${recorded_python}" != "${active_python}" ]]; then
+            echo 'Cached virtual environment was created with a different Python; recreating it...'
+            incomplete_cache_dir="${cache_dir}"
+            rm -rf "${venv_dir}"
+            create_virtual_environment "${venv_dir}" "${python_marker}" "${yamllint_version}" "${yamale_version}"
+            incomplete_cache_dir=
+        fi
     fi
 
     # https://github.com/helm/chart-testing-action/issues/62
