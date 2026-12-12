@@ -49,7 +49,32 @@ setup() {
 
     stub_curl_ok
     stub_cosign 0
-    printf '#!/bin/sh\nexit 0\n' > "${stubdir}/uv"
+    stub_uv_ok
+}
+
+# Default uv stub: succeeds at everything, logs invocations, and answers
+# `uv python find` with the interpreter named in ${workdir}/current-python
+# (or a default fake path), so tests can simulate the active Python changing
+# between runs by rewriting that file.
+stub_uv_ok() {
+    cat > "${stubdir}/uv" <<EOF
+#!/bin/sh
+echo invoked "\$@" >> "${workdir}/uv.log"
+if [ "\$1" = python ] && [ "\$2" = find ]; then
+    for arg in "\$@"; do
+        case "\$arg" in
+            -*|python|find) ;;
+            *) echo "\$arg"; exit 0 ;;
+        esac
+    done
+    if [ -f "${workdir}/current-python" ]; then
+        cat "${workdir}/current-python"
+    else
+        echo "${workdir}/python-3.15.2/bin/python"
+    fi
+fi
+exit 0
+EOF
     chmod +x "${stubdir}/uv"
 }
 
@@ -251,6 +276,20 @@ stub_uv() {
     cat > "${stubdir}/uv" <<EOF
 #!/bin/sh
 echo invoked "\$@" >> "${workdir}/uv.log"
+if [ "\$1" = python ] && [ "\$2" = find ]; then
+    for arg in "\$@"; do
+        case "\$arg" in
+            -*|python|find) ;;
+            *) echo "\$arg"; exit 0 ;;
+        esac
+    done
+    if [ -f "${workdir}/current-python" ]; then
+        cat "${workdir}/current-python"
+    else
+        echo "${workdir}/python-3.15.2/bin/python"
+    fi
+    exit 0
+fi
 [ "\$1" = pip ] && exit $1
 exit 0
 EOF
@@ -281,6 +320,150 @@ test_failed_venv_setup_leaves_nothing_reusable() {
         fail "retry after failed venv setup reinstalls" "virtual environment was not created"
     else
         pass "retry after failed venv setup reinstalls"
+    fi
+    teardown
+}
+
+#-----------------------------------------------------------------------------
+# On a persistent tool cache the venv is reused across runs, but it was built
+# with whichever Python was active on the first run. When the active Python
+# changes (e.g. setup-python '3.x' with check-latest moving 3.15.2 -> 3.15.3)
+# the cached venv no longer matches the interpreter and yamale dies with
+# "incompatible internal ABI" (#246). ct.sh records the interpreter the venv
+# was created with and recreates the venv -- keeping the verified ct binary --
+# when it no longer matches.
+#-----------------------------------------------------------------------------
+
+test_cached_venv_rebuilt_when_python_changes() {
+    setup
+    local cache_dir="${RUNNER_TOOL_CACHE}/ct/3.15.0/amd64"
+    local marker="${cache_dir}/.venv-python"
+
+    echo "${workdir}/python-3.15.2/bin/python" > "${workdir}/current-python"
+    run_ct --version 3.15.0
+    local rc_first=${rc}
+    local first_marker=""
+    [[ -f "${marker}" ]] && first_marker="$(cat "${marker}")"
+
+    # The active Python changes; the ct binary must be reused as-is (no
+    # re-download/re-verification), only the venv is recreated.
+    echo "${workdir}/python-3.15.3/bin/python" > "${workdir}/current-python"
+    : > "${workdir}/uv.log"
+    rm -f "${workdir}/cosign.log"
+    run_ct --version 3.15.0
+    local rc_second=${rc}
+    local recreated=0
+    grep -q '^invoked venv ' "${workdir}/uv.log" && recreated=1
+    local second_marker=""
+    [[ -f "${marker}" ]] && second_marker="$(cat "${marker}")"
+
+    # A further run under the new Python reuses the recreated venv.
+    : > "${workdir}/uv.log"
+    run_ct --version 3.15.0
+    local rc_third=${rc}
+    local recreated_third=0
+    grep -q '^invoked venv ' "${workdir}/uv.log" && recreated_third=1
+
+    if [[ ${rc_first} -ne 0 ]]; then
+        fail "cached venv rebuilt when Python changes" "first run exit ${rc_first}: $(output | tail -1)"
+    elif [[ "${first_marker}" != *"python-3.15.2"* ]]; then
+        fail "cached venv rebuilt when Python changes" "expected marker recording 3.15.2, got: '${first_marker}'"
+    elif [[ ${rc_second} -ne 0 ]]; then
+        fail "cached venv rebuilt when Python changes" "second run exit ${rc_second}: $(output | tail -1)"
+    elif [[ ${recreated} -ne 1 ]]; then
+        fail "cached venv rebuilt when Python changes" "venv was not recreated under the new Python"
+    elif cosign_invoked; then
+        fail "cached venv rebuilt when Python changes" "ct binary was re-verified instead of reusing the cached binary"
+    elif [[ "${second_marker}" != *"python-3.15.3"* ]]; then
+        fail "cached venv rebuilt when Python changes" "expected marker updated to 3.15.3, got: '${second_marker}'"
+    elif [[ ${rc_third} -ne 0 ]]; then
+        fail "cached venv rebuilt when Python changes" "third run exit ${rc_third}: $(output | tail -1)"
+    elif [[ ${recreated_third} -ne 0 ]]; then
+        fail "cached venv rebuilt when Python changes" "venv was recreated again under the unchanged Python"
+    else
+        pass "cached venv rebuilt when Python changes"
+    fi
+    teardown
+}
+
+# `uv venv` honours UV_PYTHON but a bare `uv python find` ignores it, so
+# ct.sh passes UV_PYTHON as the find request explicitly; without that, a
+# Python change made only via UV_PYTHON would never trigger a rebuild.
+test_cached_venv_rebuilt_when_python_request_changes() {
+    setup
+    local marker="${RUNNER_TOOL_CACHE}/ct/3.15.0/amd64/.venv-python"
+
+    run_ct --version 3.15.0
+    local rc_first=${rc}
+
+    export UV_PYTHON="${workdir}/python-3.15.3/bin/python"
+    : > "${workdir}/uv.log"
+    run_ct --version 3.15.0
+    local rc_second=${rc}
+    unset UV_PYTHON
+    local second_marker=""
+    [[ -f "${marker}" ]] && second_marker="$(cat "${marker}")"
+
+    if [[ ${rc_first} -ne 0 ]]; then
+        fail "cached venv rebuilt when UV_PYTHON changes" "first run exit ${rc_first}: $(output | tail -1)"
+    elif [[ ${rc_second} -ne 0 ]]; then
+        fail "cached venv rebuilt when UV_PYTHON changes" "second run exit ${rc_second}: $(output | tail -1)"
+    elif ! grep -q '^invoked venv ' "${workdir}/uv.log"; then
+        fail "cached venv rebuilt when UV_PYTHON changes" "venv was not recreated under the new UV_PYTHON request"
+    elif [[ "${second_marker}" != *"python-3.15.3"* ]]; then
+        fail "cached venv rebuilt when UV_PYTHON changes" "expected marker updated to 3.15.3, got: '${second_marker}'"
+    else
+        pass "cached venv rebuilt when UV_PYTHON changes"
+    fi
+    teardown
+}
+
+# Caches created before the marker existed have no recorded interpreter, so
+# their venv may have been built with any Python: recreate it once rather
+# than trusting it.
+test_cached_venv_without_marker_is_rebuilt() {
+    setup
+    local marker="${RUNNER_TOOL_CACHE}/ct/3.15.0/amd64/.venv-python"
+
+    run_ct --version 3.15.0
+    local rc_first=${rc}
+    rm -f "${marker}"
+    : > "${workdir}/uv.log"
+    run_ct --version 3.15.0
+
+    if [[ ${rc_first} -ne 0 ]]; then
+        fail "cached venv without marker is rebuilt" "first run exit ${rc_first}: $(output | tail -1)"
+    elif [[ ${rc} -ne 0 ]]; then
+        fail "cached venv without marker is rebuilt" "second run exit ${rc}: $(output | tail -1)"
+    elif ! grep -q '^invoked venv ' "${workdir}/uv.log"; then
+        fail "cached venv without marker is rebuilt" "venv was not recreated"
+    elif [[ ! -f "${marker}" ]]; then
+        fail "cached venv without marker is rebuilt" "marker was not written on rebuild"
+    else
+        pass "cached venv without marker is rebuilt"
+    fi
+    teardown
+}
+
+# Recreating the venv is an install like any other: if it fails, the cached
+# ct binary must not survive it, or the next run would reuse a broken venv.
+test_failed_venv_recreate_leaves_nothing_reusable() {
+    setup
+    run_ct --version 3.15.0
+    local rc_first=${rc}
+
+    echo "${workdir}/python-3.15.3/bin/python" > "${workdir}/current-python"
+    stub_uv 1
+    run_ct --version 3.15.0
+
+    if [[ ${rc_first} -ne 0 ]]; then
+        fail "failed venv recreate leaves nothing reusable" "first run exit ${rc_first}: $(output | tail -1)"
+    elif [[ ${rc} -eq 0 ]]; then
+        fail "failed venv recreate leaves nothing reusable" "expected non-zero exit, got 0"
+    elif [[ -n "$(find "${RUNNER_TOOL_CACHE}" -name ct -type f)" ]]; then
+        fail "failed venv recreate leaves nothing reusable" "ct binary left in the tool cache"
+    else
+        pass "failed venv recreate leaves nothing reusable"
     fi
     teardown
 }
@@ -390,6 +573,10 @@ main() {
     test_failed_verification_leaves_nothing_reusable
     test_staging_dir_is_always_cleaned_up
     test_failed_venv_setup_leaves_nothing_reusable
+    test_cached_venv_rebuilt_when_python_changes
+    test_cached_venv_rebuilt_when_python_request_changes
+    test_cached_venv_without_marker_is_rebuilt
+    test_failed_venv_recreate_leaves_nothing_reusable
     test_verify_blob_opt_out_is_case_insensitive
     test_download_failure_is_distinct_from_verification_failure
     test_successful_install
