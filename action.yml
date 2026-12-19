@@ -42,6 +42,7 @@ runs:
       with:
         version: ${{ inputs.uv_version }}
         github-token: ${{ inputs.github_token }}
+        enable-cache: 'false'
     - run: |
         cd "$GITHUB_ACTION_PATH" \
         && ./ct.sh \
